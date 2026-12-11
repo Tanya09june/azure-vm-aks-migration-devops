@@ -1,0 +1,87 @@
+trigger:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+      - pipelines/**
+      - scripts/aks-smoke-check.sh
+
+pr:
+  branches:
+    include:
+      - main
+  paths:
+    include:
+      - terraform/**
+      - pipelines/**
+
+pool:
+  # Self-hosted Linux agent inside the hub/management network with line-of-sight
+  # to private AKS API endpoints, storage accounts, and Key Vault.
+  name: platform-linux-agents
+
+variables:
+  terraformVersion: "1.8.5"
+  tfWorkingDir: "$(System.DefaultWorkingDirectory)/terraform"
+
+stages:
+  - stage: Validate
+    displayName: "Format, Validate & Static Analysis"
+    jobs:
+      - job: TerraformValidate
+        displayName: "Terraform fmt & validate"
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(terraformVersion)"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          - bash: |
+              set -euo pipefail
+              cd "$(tfWorkingDir)"
+              terraform fmt -check -recursive -diff
+              terraform init -backend=false -input=false
+              terraform validate
+            displayName: "Run terraform fmt & validate"
+
+          - bash: |
+              set -euo pipefail
+              if command -v tflint >/dev/null 2>&1; then
+                cd "$(tfWorkingDir)"
+                tflint --init
+                tflint --recursive
+              else
+                echo "##[warning]tflint not installed on agent; skipping lint step."
+              fi
+            displayName: "Run tflint (if available)"
+
+  - template: templates/terraform-env.yml
+    parameters:
+      env: dev
+      dependsOn: Validate
+      serviceConnection: "sc-azure-mig-dev"
+      adoEnvironment: "infra-dev"
+      variableGroup: "vg-mig-secrets-dev"
+      condition: succeeded()
+
+  - template: templates/terraform-env.yml
+    parameters:
+      env: test
+      dependsOn: Dev
+      serviceConnection: "sc-azure-mig-test"
+      adoEnvironment: "infra-test"
+      variableGroup: "vg-mig-secrets-test"
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+
+  - template: templates/terraform-env.yml
+    parameters:
+      env: prod
+      dependsOn: Test
+      serviceConnection: "sc-azure-mig-prod"
+      adoEnvironment: "infra-prod"
+      variableGroup: "vg-mig-secrets-prod"
+      condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))

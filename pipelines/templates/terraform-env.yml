@@ -1,0 +1,138 @@
+parameters:
+  - name: env
+    type: string
+  - name: dependsOn
+    type: string
+  - name: serviceConnection
+    type: string
+  - name: adoEnvironment
+    type: string
+  - name: variableGroup
+    type: string
+  - name: condition
+    type: string
+
+stages:
+  - stage: "${{ upper(parameters.env) }}"
+    displayName: "Deploy ${{ upper(parameters.env) }}"
+    dependsOn: ${{ parameters.dependsOn }}
+    condition: ${{ parameters.condition }}
+    variables:
+      - group: ${{ parameters.variableGroup }}
+    jobs:
+      - job: Plan
+        displayName: "Terraform Plan (${{ parameters.env }})"
+        steps:
+          - checkout: self
+
+          - task: TerraformInstaller@1
+            displayName: "Install Terraform $(terraformVersion)"
+            inputs:
+              terraformVersion: "$(terraformVersion)"
+
+          - task: AzureCLI@2
+            displayName: "Terraform init & plan (${{ parameters.env }})"
+            inputs:
+              azureSubscription: ${{ parameters.serviceConnection }}
+              scriptType: bash
+              scriptLocation: inlineScript
+              addSpnToEnvironment: true
+              inlineScript: |
+                set -euo pipefail
+                export ARM_USE_OIDC=true
+                export ARM_CLIENT_ID="$servicePrincipalId"
+                export ARM_OIDC_TOKEN="$idToken"
+                export ARM_TENANT_ID="$tenantId"
+                export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                cd "$(tfWorkingDir)"
+                terraform init -reconfigure -input=false -backend-config="environments/${{ parameters.env }}/backend.hcl"
+                terraform plan -input=false \
+                  -var-file="environments/${{ parameters.env }}/terraform.tfvars" \
+                  -out="$(Build.ArtifactStagingDirectory)/${{ parameters.env }}.tfplan"
+
+                terraform show -no-color "$(Build.ArtifactStagingDirectory)/${{ parameters.env }}.tfplan" \
+                  > "$(Build.ArtifactStagingDirectory)/${{ parameters.env }}-plan.txt"
+            env:
+              TF_VAR_linux_ssh_public_key: $(LINUX_SSH_PUBLIC_KEY)
+              TF_VAR_windows_admin_password: $(WINDOWS_ADMIN_PASSWORD)
+
+          - task: PublishPipelineArtifact@1
+            displayName: "Publish plan artifact (${{ parameters.env }})"
+            inputs:
+              targetPath: "$(Build.ArtifactStagingDirectory)"
+              artifact: "tfplan-${{ parameters.env }}"
+              publishLocation: "pipeline"
+
+      - deployment: Apply
+        displayName: "Terraform Apply & Verify (${{ parameters.env }})"
+        dependsOn: Plan
+        condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+        # Manual approval gates and branch checks are configured on the Azure DevOps
+        # Environment (e.g., infra-test and infra-prod require SRE/Platform sign-off).
+        environment: ${{ parameters.adoEnvironment }}
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - checkout: self
+
+                - task: TerraformInstaller@1
+                  displayName: "Install Terraform $(terraformVersion)"
+                  inputs:
+                    terraformVersion: "$(terraformVersion)"
+
+                - task: DownloadPipelineArtifact@2
+                  displayName: "Download plan artifact"
+                  inputs:
+                    artifactName: "tfplan-${{ parameters.env }}"
+                    targetPath: "$(Pipeline.Workspace)/tfplan-${{ parameters.env }}"
+
+                - task: AzureCLI@2
+                  displayName: "Terraform apply (${{ parameters.env }})"
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    addSpnToEnvironment: true
+                    inlineScript: |
+                      set -euo pipefail
+                      export ARM_USE_OIDC=true
+                      export ARM_CLIENT_ID="$servicePrincipalId"
+                      export ARM_OIDC_TOKEN="$idToken"
+                      export ARM_TENANT_ID="$tenantId"
+                      export ARM_SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
+
+                      cd "$(tfWorkingDir)"
+                      terraform init -reconfigure -input=false -backend-config="environments/${{ parameters.env }}/backend.hcl"
+                      terraform apply -input=false -auto-approve \
+                        "$(Pipeline.Workspace)/tfplan-${{ parameters.env }}/${{ parameters.env }}.tfplan"
+
+                      terraform output -json > "$(Pipeline.Workspace)/tf-outputs-${{ parameters.env }}.json"
+                  env:
+                    TF_VAR_linux_ssh_public_key: $(LINUX_SSH_PUBLIC_KEY)
+                    TF_VAR_windows_admin_password: $(WINDOWS_ADMIN_PASSWORD)
+
+                - task: AzureCLI@2
+                  displayName: "Post-deploy infrastructure & AKS smoke check"
+                  inputs:
+                    azureSubscription: ${{ parameters.serviceConnection }}
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      set -euo pipefail
+                      OUTPUT_FILE="$(Pipeline.Workspace)/tf-outputs-${{ parameters.env }}.json"
+                      RG_COMPUTE=$(jq -r '.resource_groups.value.compute' "$OUTPUT_FILE")
+                      RG_AKS=$(jq -r '.resource_groups.value.aks' "$OUTPUT_FILE")
+                      AKS_NAME=$(jq -r '.aks_cluster_name.value' "$OUTPUT_FILE")
+
+                      echo "Checking VM power states in $RG_COMPUTE..."
+                      az vm list -g "$RG_COMPUTE" -d --query "[].{Name:name,PowerState:powerState,PrivateIP:privateIps}" -o table
+
+                      if [[ "$AKS_NAME" != "null" && -n "$AKS_NAME" ]]; then
+                        echo "Running AKS smoke check against $AKS_NAME..."
+                        chmod +x "$(System.DefaultWorkingDirectory)/scripts/aks-smoke-check.sh"
+                        "$(System.DefaultWorkingDirectory)/scripts/aks-smoke-check.sh" \
+                          --resource-group "$RG_AKS" \
+                          --cluster-name "$AKS_NAME"
+                      fi

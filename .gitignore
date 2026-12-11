@@ -1,0 +1,32 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfplan.txt
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Local secret / sensitive variable overrides
+*.auto.tfvars
+*.auto.tfvars.json
+!environments/*/*.tfvars
+
+# Scripts / temp outputs
+*.log
+*.tmp
+precheck-*.json
+precheck-*.txt
+checksums-*.sha256
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
