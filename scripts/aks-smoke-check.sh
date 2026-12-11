@@ -1,6 +1,3 @@
-#!/usr/bin/env bash
-# Post-deploy / post-cutover AKS baseline verification script.
-# Uses an isolated temporary KUBECONFIG so operator or CI runner configs are untouched.
 
 set -euo pipefail
 
